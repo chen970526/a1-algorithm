@@ -1,7 +1,24 @@
-# a1-algorithm
-A1 建图算法：终态 2D 户型/墙体，3D 仅诊断。
-- offline/：fuse_v6.py（SO(3)+高度带+LogOdds 墙）、fuse_v5r1/r2/r3.py、fuse6/fuse7.py
-- realtime/：v7-live.js（V7 lost 冻结+全局重定位+防串图，v7:false 切回 V6）、v6-live.js、replay.js
-- docs/：算法文档与版本记录
-数据格式：{imu:[{mono,gyro[deg/s],acc[m/s2]}], a1:[{phone_mono,frame:{data:{ranges[360]}}}]}，约 6Hz 帧/66Hz IMU。回放：node 用 createV6Live/createV7Live feedImu/feedFrame 逐批喂入；离线 python3 fuse_v6.py 按脚本内入口。示例大 json 不入库，数据在 Personal Cloud Hub 线上 a1-imu 列表。
-版本：V5 修复沿用 V5 号；V6 SO(3) 版；V7 防串图（2026-12-30 上线）。
+# A1 算法
+
+终态 2D 户型/墙体建图，3D 只作诊断。`offline/` 离线 Python 融合（fuse_v6 为当前版，fuse6/7、fuse_v5r1/r2/r3 为演进版），`realtime/` 实时 JS（v7-live 当前版），`local_api.py` 本地建图服务。
+
+## 本地算法服务（前端 /fuse 代理到这里）
+```powershell
+pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
+uvicorn local_api:app --host 127.0.0.1 --port 8000
+```
+POST /fuse，body `{"imu":[...],"a1":[...]}`，返回 fuse_v6 建图结果（walls/traj/occ_points/frame_pts/metrics）。
+
+## 离线跑一份数据
+```powershell
+python offline/fuse_v6.py --input imu-xxx.json.gz --out ./out_v6
+```
+
+## 数据格式
+- imu: `[{mono, gyro:[deg/s x3], acc:[m/s2 x3]}]` 约 66Hz，手机时钟
+- a1: `[{phone_mono, phone_wall, frame:{type:"a1", esp_ms, data:{ranges:[360]}}}]`
+
+## 实时回放
+`node realtime/replay.js realtime/v7-live.js <数据.json>`（见文件头注释）。
+
+提交规范见 docs/commit-convention.md。
