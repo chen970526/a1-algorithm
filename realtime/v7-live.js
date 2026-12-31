@@ -1,7 +1,9 @@
-// A1 V7 realtime: V6 core + incremental occupancy set (perf) + motion-prior ICP,
-// lost-freeze and global relocalization (hand-swap 180deg / scan-gap anti-crossover).
-// Config-driven, reusable: createV7Live(cfg) -> {reset, feedImu, feedFrame, flush, state}
-// cfg.reloc=false / cfg.motionPrior=false degrade to V6 behaviour for comparison.
+// A1 V7 realtime: V6 core + lost-freeze + global relocalization (dyaw +-180) + pinch/stall skip + stale-queue drop.
+// cfg.v7=false reproduces V6 exactly (switch back).
+// (mapHash/occupiedPts/extractWalls iterate occupied cells, clamp touches only updated cells)
+// Config-driven, reusable: createV6Live(cfg) -> {reset, feedImu, feedFrame, flush, state}
+// Offline V6 differences (realtime): bias from still-detection instead of quietest-window,
+// deskew fixed reverse/offset (verified on imu-5) instead of auto sweep, walls periodic.
 (function (root) {
   'use strict';
   var DEF = {
@@ -9,8 +11,9 @@
     alpha: 0.015, deskewReverse: true, deskewOffsetMs: 60, scanPeriodMs: 163,
     zFlat: 0.35, zTilt: 0.22, tiltSkipDeg: 50, minRange: 0.15, maxRange: 8,
     occThr: 1.8, mapThr: 1.2, sensorZ: 1.7, wallEveryMs: 2000,
-    reloc: true, motionPrior: true, maxDyawStepDeg: 18, maxPosStep: 0.45,
-    lostInl: 0.45, relocInl: 0.80, relocRad: 1.6, gyroFreezeDeg: 150, wallScorePts: 2000
+    v7: true, lostInl: 0.40, suspectInl: 0.45, jumpGate: 0.55, dyawGate: 0.60,
+    relocAcceptInl: 0.70, relocMargin: 0.20, relocTransRad: 1.6, relocTransStep: 0.4,
+    pinchValidMin: 40, maxStep: 0.30, maxDyawStep: 0.30, stallEspMs: 900, gyroFastDeg: 260, dropStaleMs: 0, maxPending: 8
   };
   function qmul(a, b) {
     return [
@@ -43,7 +46,7 @@
     return [wa*a[0]+wb*b[0], wa*a[1]+wb*b[1], wa*a[2]+wb*b[2], wa*a[3]+wb*b[3]];
   }
 
-  function createV7Live(cfgIn) {
+  function createV6Live(cfgIn) {
     var cfg = {}; for (var k in DEF) cfg[k] = DEF[k];
     if (cfgIn) for (var k2 in cfgIn) cfg[k2] = cfgIn[k2];
     var S;
@@ -53,10 +56,9 @@
         lastMono: 0, imuBuf: [], // {mono,q}
         x: 0, y: 0, dyaw: 0, traj: [], framePts: [], walls: [], doorways: [], theta0: 0,
         grid: new Float32Array(cfg.W * cfg.H),
-        used: 0, skipped: {tilt:0, few:0, icp:0}, gaps: 0, lastEsp: 0, espOffset: null,
+        used: 0, skipped: {tilt:0, few:0, icp:0, lost:0, pinch:0, stale:0}, gaps: 0, relocCount: 0, lostStreak: 0, frameLog: [], gyroMag: 0, lastRanges: null, lastEsp: 0, espOffset: null,
         pending: [], lastInl: 0, lastMed: 0, tiltDeg: 0, yawDisp: 0, pitch: 0, roll: 0,
-        lastWallAt: 0, framesSeen: 0, procMs: 0,
-        occSet: new Set(), lost: false, lostN: 0, lastRelocFrame: -99, relocCount: 0, relocLog: [], gyroRate: 0
+        lastWallAt: 0, wallPending: false, framesSeen: 0, procMs: 0, occSet: new Set(), wallMs: 0, missStamp: new Int32Array(cfg.W*cfg.H), stampCur: 0
       };
     }
     reset();
@@ -75,7 +77,6 @@
         var dt = (r.mono - S.lastMono) / 1000;
         // still-detection bias (replaces offline quietest window)
         var gn0 = Math.hypot(gyro[0]-S.bias[0], gyro[1]-S.bias[1], gyro[2]-S.bias[2]);
-        S.gyroRate = S.gyroRate*0.85 + gn0*0.15;
         if (gn0 < 4 && Math.abs(an - S.gRef) < 0.35 && dt > 0 && dt < 0.1) {
           S.stillMs += dt * 1000;
           if (S.stillMs > 300) {
@@ -108,7 +109,7 @@
             }
           }
         }
-        S.lastMono = r.mono;
+        S.lastMono = r.mono; S.gyroMag = Math.hypot(gyro[0],gyro[1],gyro[2]);
         S.imuBuf.push({mono: r.mono, q: S.q.slice()});
       }
       // keep last 6s of attitude history
@@ -130,7 +131,17 @@
       return slerp(a.q, b.q, Math.min(1, Math.max(0, f)));
     }
 
-    function feedFrame(f) { S.pending.push(f); drainPending(false); }
+    function feedFrame(f) {
+      S.pending.push(f);
+      if (cfg.v7 && cfg.dropStaleMs > 0) {
+        // queue backlog: drop stale frames, keep newest (raw export is stored by page separately)
+        while (S.pending.length > 1 && S.lastMono && S.pending[0].phone_mono < S.lastMono - cfg.dropStaleMs) {
+          S.pending.shift(); S.skipped.stale++;
+        }
+        while (S.pending.length > cfg.maxPending) { S.pending.shift(); S.skipped.stale++; }
+      }
+      drainPending(false);
+    }
     function flush() { drainPending(true); extractWalls(); }
     function drainPending(force) {
       while (S.pending.length) {
@@ -162,13 +173,13 @@
         if (!v || !(v > cfg.minRange && v < cfg.maxRange)) continue;
         var kk = cfg.deskewReverse ? (n - 1 - k) : k;
         var ti = tEnd - cfg.scanPeriodMs + (kk / Math.max(1, n)) * cfg.scanPeriodMs;
-        var R = qmat(quatAt(ti));
+        var q = quatAt(ti), qw=q[0], qx=q[1], qy=q[2], qz=q[3];
         var ang = k * 2*Math.PI / Math.max(1, n);
         var lx = Math.sin(ang)*v, ly = Math.cos(ang)*v;
         pts.push([
-          R[0][0]*lx + R[0][1]*ly,
-          R[1][0]*lx + R[1][1]*ly,
-          R[2][0]*lx + R[2][1]*ly]);
+          (1-2*(qy*qy+qz*qz))*lx + 2*(qx*qy-qz*qw)*ly,
+          2*(qx*qy+qz*qw)*lx + (1-2*(qx*qx+qz*qz))*ly,
+          2*(qx*qz-qy*qw)*lx + 2*(qy*qz+qx*qw)*ly]);
       }
       // display heading from forward vector
       var fw = [Rref[0][1], Rref[1][1], Rref[2][1]];
@@ -182,16 +193,27 @@
     }
 
     function mapHash() {
-      var cell = 0.12, hash = {}, pts = [];
+      var cell = 0.12, pxs = [], pys = [];
       S.occSet.forEach(function (idx) {
         if (S.grid[idx] <= cfg.mapThr) return;
         var ix = idx % cfg.W, iy = (idx / cfg.W) | 0;
-        var px = cfg.ox + (ix+0.5)*cfg.res, py = cfg.oy + (iy+0.5)*cfg.res;
-        pts.push([px, py]);
-        var key = Math.floor(px/cell) + ',' + Math.floor(py/cell);
-        (hash[key] = hash[key] || []).push(pts.length-1);
+        pxs.push(cfg.ox + (ix+0.5)*cfg.res); pys.push(cfg.oy + (iy+0.5)*cfg.res);
       });
-      return {pts: pts, hash: hash, cell: cell};
+      var n = pxs.length;
+      var xs = new Float32Array(n), ys = new Float32Array(n);
+      var NB = 256, counts = new Int32Array(NB*NB);
+      for (var i = 0; i < n; i++) {
+        xs[i] = pxs[i]; ys[i] = pys[i];
+        counts[(Math.floor(pys[i]/cell)+128)*NB + (Math.floor(pxs[i]/cell)+128)]++;
+      }
+      var starts = new Int32Array(NB*NB+1);
+      for (var b = 0; b < NB*NB; b++) starts[b+1] = starts[b] + counts[b];
+      var order = new Int32Array(n), cursor = starts.slice(0, NB*NB);
+      for (var j = 0; j < n; j++) {
+        var bk = (Math.floor(pys[j]/cell)+128)*NB + (Math.floor(pxs[j]/cell)+128);
+        order[cursor[bk]++] = j;
+      }
+      return {pts: pxs, xs: xs, ys: ys, starts: starts, order: order, NB: NB, cell: cell};
     }
     function nn(map, x, y, maxD) {
       var cell = map.cell, cx = Math.floor(x/cell), cy = Math.floor(y/cell);
@@ -199,10 +221,11 @@
       for (var ring = 0; ring <= ringMax; ring++) {
         for (var dx = -ring; dx <= ring; dx++) for (var dy = -ring; dy <= ring; dy++) {
           if (Math.max(Math.abs(dx), Math.abs(dy)) !== ring) continue;
-          var arr = map.hash[(cx+dx)+','+(cy+dy)]; if (!arr) continue;
-          for (var i = 0; i < arr.length; i++) {
-            var p = map.pts[arr[i]], ddx = p[0]-x, ddy = p[1]-y, d2 = ddx*ddx+ddy*ddy;
-            if (d2 < bestD2) { bestD2 = d2; best = arr[i]; }
+          var bk = (cy+dy+128)*map.NB + (cx+dx+128);
+          for (var oi = map.starts[bk]; oi < map.starts[bk+1]; oi++) {
+            var pi = map.order[oi];
+            var ddx = map.xs[pi]-x, ddy = map.ys[pi]-y, d2 = ddx*ddx+ddy*ddy;
+            if (d2 < bestD2) { bestD2 = d2; best = pi; }
           }
         }
         if (best >= 0 && ring*cell > Math.sqrt(bestD2)) break;
@@ -210,18 +233,17 @@
       return best < 0 ? null : {idx: best, dist: Math.sqrt(bestD2)};
     }
 
-    function icp(pts, map, x, y, dyaw, maxDt, maxDa) {
+    function icp(pts, map, x, y, dyaw, maxDt) {
       maxDt = maxDt || 0.35;
       var tx = x, ty = y, ta = dyaw;
-      var sub = pts.filter(function (_, i) { return i % 2 === 0; });
-      var daTot = 0;
-      for (var it = 0; it < 10; it++) {
+      var sub = []; for (var si = 0; si < pts.length; si += 2) sub.push(pts[si]);
+      for (var it = 0; it < 15; it++) {
         var c = Math.cos(ta), s = Math.sin(ta), thr = it < 6 ? 0.25 : 0.10;
         var A = [], B = [];
         for (var i = 0; i < sub.length; i++) {
           var px = c*sub[i][0]-s*sub[i][1]+tx, py = s*sub[i][0]+c*sub[i][1]+ty;
           var m = nn(map, px, py, thr);
-          if (m) { A.push([px, py]); B.push(map.pts[m.idx]); }
+          if (m) { A.push([px, py]); B.push([map.xs[m.idx], map.ys[m.idx]]); }
         }
         if (A.length < 25) break;
         var cax=0,cay=0,cbx=0,cby=0;
@@ -233,11 +255,6 @@
           cross += ax*by-ay*bx; dot += ax*bx+ay*by;
         }
         var da = Math.max(-0.12, Math.min(0.12, Math.atan2(cross, dot)));
-        if (maxDa != null) { // motion prior: total dyaw correction change per frame is bounded
-          var room = maxDa - Math.abs(daTot);
-          if (room <= 0) da = 0; else da = Math.max(-room, Math.min(room, da));
-          daTot += da;
-        }
         ta += da;
         var c2=Math.cos(da), s2=Math.sin(da);
         var tnx = c2*tx - s2*ty + (cbx - (c2*cax - s2*cay));
@@ -250,76 +267,57 @@
       for (var k = 0; k < pts.length; k++) {
         var wx = cc*pts[k][0]-ss*pts[k][1]+tx, wy = ss*pts[k][0]+cc*pts[k][1]+ty;
         wpts.push([wx, wy, pts[k][2]]);
-        var mm = nn(map, wx, wy, 1.0);
-        var d = mm ? mm.dist : 1.0; dists.push(d); if (d < 0.08) inl++;
+        var mm = nn(map, wx, wy, 0.30);
+        var d = mm ? mm.dist : 0.30; dists.push(d); if (d < 0.08) inl++;
       }
       dists.sort(function(a,b){return a-b;});
       return {x:tx, y:ty, dyaw:ta, med: dists.length?dists[dists.length>>1]:0,
               inl: pts.length?inl/pts.length:0, wpts:wpts};
     }
 
-    function dilatedSet() {
-      var dil = new Set();
-      S.occSet.forEach(function (idx) {
-        if (S.grid[idx] <= cfg.mapThr) return;
-        var ix = idx % cfg.W, iy = (idx / cfg.W) | 0;
-        for (var dy = -1; dy <= 1; dy++) for (var dx = -1; dx <= 1; dx++) {
-          var jx = ix+dx, jy = iy+dy;
-          if (jx>=0 && jx<cfg.W && jy>=0 && jy<cfg.H) dil.add(jy*cfg.W+jx);
+    function hitTest(map, x, y) { // exact nn<=0.12 hit test with early exit
+      var cell = map.cell, cx = Math.floor(x/cell), cy = Math.floor(y/cell);
+      for (var dx = -1; dx <= 1; dx++) for (var dy = -1; dy <= 1; dy++) {
+        var bk = (cy+dy+128)*map.NB + (cx+dx+128);
+        for (var oi = map.starts[bk]; oi < map.starts[bk+1]; oi++) {
+          var pi = map.order[oi];
+          var ddx = map.xs[pi]-x, ddy = map.ys[pi]-y;
+          if (ddx*ddx+ddy*ddy < 0.0144) return true;
         }
-      });
-      return dil;
-    }
-    function gridScore(dil, rp, tx, ty) {
-      var hit = 0;
-      for (var i = 0; i < rp.length; i++) {
-        var gx = Math.floor((rp[i][0]+tx-cfg.ox)/cfg.res);
-        var gy = Math.floor((rp[i][1]+ty-cfg.oy)/cfg.res);
-        if (gx>=0 && gx<cfg.W && gy>=0 && gy<cfg.H && dil.has(gy*cfg.W+gx)) hit++;
       }
-      return rp.length ? hit/rp.length : 0;
+      return false;
     }
     function coarse(pts, map, x, y, dyaw, rad) {
-      var dil = dilatedSet();
-      var sub = pts.filter(function (_, i) { return i % 5 === 0; });
-      var best = {sc:-1, x:x, y:y, a:dyaw};
-      for (var ddeg = -25; ddeg <= 25; ddeg += 5) {
-        var a = dyaw + ddeg*Math.PI/180, c = Math.cos(a), sn = Math.sin(a);
-        var rp = sub.map(function(p){return [c*p[0]-sn*p[1], sn*p[0]+c*p[1]];});
+      var sub = []; for (var si = 0; si < pts.length; si += 5) sub.push(pts[si]);
+      // candidates evaluated promising-first with branch-and-bound pruning;
+      // tie-break by original order, so selection is identical to exhaustive scan
+      var cands = [], oi = 0;
+      for (var ddeg = -25; ddeg <= 25; ddeg += 5)
         for (var ddx = -rad; ddx <= rad+1e-6; ddx += 0.2)
-          for (var ddy = -rad; ddy <= rad+1e-6; ddy += 0.2) {
-            var sc = gridScore(dil, rp, x+ddx, y+ddy);
-            if (sc > best.sc) best = {sc:sc, x:x+ddx, y:y+ddy, a:a};
-          }
-      }
-      return best;
-    }
-
-    function normAng(a) { while (a > Math.PI) a -= 2*Math.PI; while (a < -Math.PI) a += 2*Math.PI; return a; }
-    // Global relocalization: dyaw full +-180 search + translation grid around current pose,
-    // scored on dilated occupancy grid, top candidates refined by ICP.
-    function globalReloc(pts, map) {
-      var dil = dilatedSet();
-      var sub = pts.filter(function (_, i) { return i % 8 === 0; });
-      var cands = [];
-      for (var ddeg = -180; ddeg < 180; ddeg += 15) {
-        var a = S.dyaw + ddeg*Math.PI/180, c = Math.cos(a), sn = Math.sin(a);
-        var rp = sub.map(function(p){ return [c*p[0]-sn*p[1], sn*p[0]+c*p[1]]; });
-        for (var ddx = -cfg.relocRad; ddx <= cfg.relocRad+1e-6; ddx += 0.5)
-          for (var ddy = -cfg.relocRad; ddy <= cfg.relocRad+1e-6; ddy += 0.5)
-            cands.push({sc: gridScore(dil, rp, S.x+ddx, S.y+ddy), x: S.x+ddx, y: S.y+ddy, a: a});
-      }
-      cands.sort(function (p, q) { return q.sc - p.sc; });
-      var best = null, tried = [];
-      for (var ci = 0; ci < cands.length && tried.length < 4; ci++) {
+          for (var ddy = -rad; ddy <= rad+1e-6; ddy += 0.2)
+            cands.push({ddeg: ddeg, ddx: ddx, ddy: ddy, oi: oi++,
+                        pri: Math.abs(ddeg)/25 + Math.hypot(ddx, ddy)});
+      cands.sort(function (p, q) { return p.pri - q.pri; });
+      var rpCache = {};
+      var best = {sc:-1, x:x, y:y, a:dyaw}, bestHit = -1, bestOi = 1e9;
+      for (var ci = 0; ci < cands.length; ci++) {
         var cd = cands[ci];
-        var dup = tried.some(function (t) {
-          return Math.abs(normAng(t.a-cd.a)) < 0.35 && Math.hypot(t.x-cd.x, t.y-cd.y) < 0.6;
-        });
-        if (dup) continue;
-        tried.push(cd);
-        var r = icp(pts, map, cd.x, cd.y, cd.a, 0.5, 16*Math.PI/180);
-        if (!best || r.inl > best.inl) best = r;
+        var rp = rpCache[cd.ddeg];
+        if (!rp) {
+          var a = dyaw + cd.ddeg*Math.PI/180, c = Math.cos(a), sn = Math.sin(a);
+          rp = sub.map(function(p){return [c*p[0]-sn*p[1], sn*p[0]+c*p[1]];});
+          rpCache[cd.ddeg] = rp;
+        }
+        var hit = 0, tx = x+cd.ddx, ty = y+cd.ddy;
+        for (var i = 0; i < rp.length; i++) {
+          if (hit + (rp.length - i) < bestHit ||
+              (hit + (rp.length - i) === bestHit && cd.oi > bestOi)) { hit = -1; break; }
+          if (hitTest(map, rp[i][0]+tx, rp[i][1]+ty)) hit++;
+        }
+        if (hit > bestHit || (hit === bestHit && cd.oi < bestOi)) {
+          bestHit = hit; bestOi = cd.oi;
+          best = {sc: rp.length ? hit/rp.length : 0, x: tx, y: ty, a: dyaw + cd.ddeg*Math.PI/180};
+        }
       }
       return best;
     }
@@ -327,7 +325,8 @@
     function rayUpdate(x0, y0, wpts, wHit, wMiss) {
       var cx = Math.floor((x0-cfg.ox)/cfg.res), cy = Math.floor((y0-cfg.oy)/cfg.res);
       if (!(cx>=0 && cx<cfg.W && cy>=0 && cy<cfg.H)) return;
-      var miss = {}, hits = [];
+      S.stampCur++;
+      var missList = [], hits = [];
       wpts.forEach(function(p){
         var ex = Math.floor((p[0]-cfg.ox)/cfg.res), ey = Math.floor((p[1]-cfg.oy)/cfg.res);
         var dx = ex-cx, dy = ey-cy, ln = Math.hypot(dx, dy);
@@ -336,22 +335,62 @@
           var steps = Math.max(Math.abs(ex2-cx), Math.abs(ey2-cy));
           for (var i = 0; i <= steps; i++) {
             var mx = Math.round(cx + (ex2-cx)*i/steps), my = Math.round(cy + (ey2-cy)*i/steps);
-            if (mx>=0 && mx<cfg.W && my>=0 && my<cfg.H) miss[my*cfg.W+mx] = 1;
+            if (mx>=0 && mx<cfg.W && my>=0 && my<cfg.H) {
+              var mi = my*cfg.W+mx;
+              if (S.missStamp[mi] !== S.stampCur) { S.missStamp[mi] = S.stampCur; missList.push(mi); }
+            }
           }
         }
         if (ex>=0 && ex<cfg.W && ey>=0 && ey<cfg.H) hits.push(ey*cfg.W+ex);
       });
-      var touched = {};
-      for (var key in miss) { S.grid[key] -= wMiss; touched[key] = 1; }
-      hits.forEach(function(idx){ S.grid[idx] += wHit; touched[idx] = 1; });
-      for (var t in touched) {
-        var ti = +t;
+      for (var mi2 = 0; mi2 < missList.length; mi2++) S.grid[missList[mi2]] -= wMiss;
+      hits.forEach(function(idx){ S.grid[idx] += wHit; });
+      // clamp + occSet only for touched cells (miss deduped, hits may repeat: stamp again)
+      S.stampCur++;
+      function touch(ti) {
+        if (S.missStamp[ti] === S.stampCur) return;
+        S.missStamp[ti] = S.stampCur;
         if (S.grid[ti] > 8) S.grid[ti] = 8; else if (S.grid[ti] < -4) S.grid[ti] = -4;
         if (S.grid[ti] > cfg.mapThr) S.occSet.add(ti); else S.occSet.delete(ti);
       }
+      missList.forEach(touch); hits.forEach(touch);
     }
 
-    function processFrame(f, pmClean, esp) {
+    // V7 global relocalization: dyaw full +-180 search + translation grid around current
+    // pose and map centroid, occ hit-test scoring, top candidates refined by ICP.
+    function globalReloc(pts, map) {
+      var sub = []; for (var si = 0; si < pts.length; si += 4) sub.push(pts[si]);
+      var cx = 0, cy = 0;
+      for (var mi = 0; mi < map.xs.length; mi++) { cx += map.xs[mi]; cy += map.ys[mi]; }
+      cx /= Math.max(1, map.xs.length); cy /= Math.max(1, map.xs.length);
+      var centers = [[S.x, S.y], [cx, cy]];
+      var cands = [];
+      for (var ddeg = -180; ddeg < 180; ddeg += 5) {
+        var a = S.dyaw + ddeg*Math.PI/180, c = Math.cos(a), sn = Math.sin(a);
+        var rp = sub.map(function(p){return [c*p[0]-sn*p[1], sn*p[0]+c*p[1]];});
+        for (var ci = 0; ci < centers.length; ci++) {
+          for (var ddx = -cfg.relocTransRad; ddx <= cfg.relocTransRad+1e-6; ddx += cfg.relocTransStep)
+            for (var ddy = -cfg.relocTransRad; ddy <= cfg.relocTransRad+1e-6; ddy += cfg.relocTransStep) {
+              var tx = centers[ci][0]+ddx, ty = centers[ci][1]+ddy, hit = 0;
+              for (var i = 0; i < rp.length; i++)
+                if (hitTest(map, rp[i][0]+tx, rp[i][1]+ty)) hit++;
+              cands.push({hit: hit, x: tx, y: ty, a: a});
+            }
+        }
+      }
+      cands.sort(function(p,q){return q.hit-p.hit;});
+      var best = null;
+      for (var ti = 0; ti < Math.min(4, cands.length); ti++) {
+        var cd = cands[ti];
+        if (best && cd.hit < best.hit0 * 0.7) break;
+        var r = icp(pts, map, cd.x, cd.y, cd.a, 0.60);
+        r.hit0 = cd.hit;
+        if (!best || r.inl > best.inl) best = r;
+      }
+      return best;
+    }
+
+    function processFrameInner(f, pmClean, esp) {
       var t0 = Date.now();
       S.framesSeen++;
       var fr = deskew(f, pmClean);
@@ -359,59 +398,93 @@
       var espDt = (typeof esp === 'number' && S.lastEsp) ? esp - S.lastEsp : 0;
       if (typeof esp === 'number') S.lastEsp = esp;
       if (fr.tilt > cfg.tiltSkipDeg) { S.skipped.tilt++; S.traj.push([S.x,S.y,S.dyaw]); return; }
+      if (cfg.v7) {
+        // pinch/stall: rotor held -> near-empty ranges or esp frame stall; skip, no map insert
+        var ranges0 = (f.frame && f.frame.data && f.frame.data.ranges) || [];
+        var valid0 = 0; for (var vi = 0; vi < ranges0.length; vi++) if (ranges0[vi]) valid0++;
+        if (valid0 < cfg.pinchValidMin || espDt > cfg.stallEspMs && valid0 < 120) {
+          S.skipped.pinch++; S.traj.push([S.x,S.y,S.dyaw]); return;
+        }
+      }
       var zb = fr.tilt < 15 ? cfg.zFlat : cfg.zTilt;
-      var use = fr.pts.filter(function(p){ return Math.abs(p[2]) <= zb; });
+      var use = []; for (var ui = 0; ui < fr.pts.length; ui++) if (Math.abs(fr.pts[ui][2]) <= zb) use.push(fr.pts[ui]);
       if (use.length < 40) { S.skipped.few++; S.traj.push([S.x,S.y,S.dyaw]); return; }
       var map = mapHash(), wpts;
       if (map.pts.length >= 80) {
-        var dtSec = espDt > 0 ? Math.min(3, Math.max(0.05, espDt/1000)) : 0.163;
-        if (espDt > 400) S.gaps++;
-        var allowYaw = cfg.motionPrior ? 30*Math.PI/180 : null;
-        var r = icp(use, map, S.x, S.y, S.dyaw, 0.35, allowYaw);
+        var r = icp(use, map, S.x, S.y, S.dyaw);
         if (r.inl < 0.55 || espDt > 400) {
+          if (espDt > 400) S.gaps++;
           var co = coarse(use, map, S.x, S.y, S.dyaw, espDt > 400 ? 0.8 : 0.35);
-          var cr = icp(use, map, co.x, co.y, co.a, 0.60, 16*Math.PI/180);
-          if (cr.inl > r.inl) r = cr;
+          var r2 = icp(use, map, co.x, co.y, co.a, 0.60);
+          if (!cfg.v7 || r2.inl >= r.inl) r = r2;
         }
-        var jumpPos = Math.hypot(r.x-S.x, r.y-S.y);
-        var jumpYaw = Math.abs(normAng(r.dyaw - S.dyaw));
-        var suspect = r.inl < cfg.lostInl ||
-          (cfg.motionPrior && jumpYaw > 30*Math.PI/180 && r.inl < 0.90) ||
-          (cfg.motionPrior && jumpPos > 1.2 && r.inl < 0.90);
-        if (suspect && cfg.reloc && S.used >= 8 && (S.lostN >= 1 || r.inl < 0.40) &&
-            S.framesSeen - S.lastRelocFrame >= 5) {
-          S.lastRelocFrame = S.framesSeen;
-          var gr = globalReloc(use, map);
-          if (gr && gr.inl >= cfg.relocInl && gr.inl > r.inl + 0.20) {
-            S.relocLog.push({frame: S.framesSeen, fromInl: +r.inl.toFixed(2), toInl: +gr.inl.toFixed(2),
-              dYawDeg: +(normAng(gr.dyaw-S.dyaw)*180/Math.PI).toFixed(0),
-              dx: +(gr.x-S.x).toFixed(2), dy: +(gr.y-S.y).toFixed(2)});
-            S.relocCount++; r = gr; suspect = false;
+        if (cfg.v7 && S.used >= 8) {
+          var jump = Math.hypot(r.x - S.x, r.y - S.y);
+          var dyawJump = Math.abs(Math.atan2(Math.sin(r.dyaw - S.dyaw), Math.cos(r.dyaw - S.dyaw)));
+          var suspect = r.inl < cfg.suspectInl ||
+                        (dyawJump > cfg.dyawGate && r.inl < 0.60) ||
+                        S.lostStreak > 0;
+          if (suspect) {
+            var g = globalReloc(use, map);
+            if (g && g.inl >= cfg.relocAcceptInl && g.inl >= r.inl + cfg.relocMargin &&
+                Math.hypot(g.x - S.x, g.y - S.y) <= 2.5) {
+              g.reloc = true; r = g; S.relocCount++; S.lostStreak = 0;
+            } else if (r.inl < cfg.lostInl && S.used >= 40) {
+              // lost: freeze map insertion, keep last pose, retry reloc next frame
+              S.skipped.lost++; S.lostStreak++;
+              S.traj.push([S.x,S.y,S.dyaw]); return;
+            }
           }
         }
-        var gyroBad = S.gyroRate > cfg.gyroFreezeDeg && r.inl < 0.85;
-        if ((suspect || gyroBad) && S.used >= 8) {
-          S.lostN++; S.lost = S.lostN >= 2 || r.inl < 0.45;
-          S.skipped.icp++; S.lastInl = r.inl; S.lastMed = r.med;
-          S.traj.push([S.x,S.y,S.dyaw]); return;
+        if (r.inl < 0.45 && S.used >= 8) {
+          S.skipped.icp++; S.traj.push([S.x,S.y,S.dyaw]); return;
         }
-        S.lost = false; S.lostN = 0;
+        S.lostStreak = 0;
+        if (cfg.v7 && !r.reloc) {
+          // pose step clamp: one ICP frame cannot teleport; reloc acceptance is exempt
+          var jx = r.x - S.x, jy = r.y - S.y, jl = Math.hypot(jx, jy);
+          var da2 = Math.atan2(Math.sin(r.dyaw - S.dyaw), Math.cos(r.dyaw - S.dyaw));
+          if (jl > cfg.maxStep || Math.abs(da2) > cfg.maxDyawStep) {
+            var sc2 = jl > cfg.maxStep ? cfg.maxStep / jl : 1;
+            var nx = S.x + jx * sc2, ny = S.y + jy * sc2;
+            var na = S.dyaw + Math.max(-cfg.maxDyawStep, Math.min(cfg.maxDyawStep, da2));
+            var cc2 = Math.cos(na), ss2 = Math.sin(na);
+            r = {x: nx, y: ny, dyaw: na, inl: r.inl, med: r.med,
+                 wpts: use.map(function(p){ return [cc2*p[0]-ss2*p[1]+nx, ss2*p[0]+cc2*p[1]+ny, p[2]]; })};
+          }
+        }
         S.x = r.x; S.y = r.y; S.dyaw = r.dyaw; S.lastInl = r.inl; S.lastMed = r.med; wpts = r.wpts;
       } else {
         var c = Math.cos(S.dyaw), s = Math.sin(S.dyaw);
         wpts = use.map(function(p){ return [c*p[0]-s*p[1]+S.x, s*p[0]+c*p[1]+S.y, p[2]]; });
       }
-      var wsc = fr.tilt <= 18 ? 1.0 : 0.45;
+      var wsc = fr.tilt <= 18 ? 1.0 : 0.45; if (cfg.v7 && S.lastInl && S.lastInl < 0.6) wsc *= 0.5; if (cfg.v7 && S.gyroMag > cfg.gyroFastDeg) wsc *= 0.6;
       rayUpdate(S.x, S.y, wpts, 0.90*wsc, 0.20*wsc);
       S.used++;
-      S.framePts.push(wpts.map(function(p){ return [p[0], p[1], p[2]+cfg.sensorZ]; }));
+      for (var wi = 0; wi < wpts.length; wi++) wpts[wi][2] += cfg.sensorZ;
+      S.framePts.push(wpts);
       if (S.framePts.length > 400) S.framePts.splice(0, S.framePts.length-400);
-      S.traj.push([S.x, S.y, S.dyaw]);
+      S.traj.push([S.x, S.y, S.dyaw]); if (S.traj.length > 3000) { var nt=[]; for (var ti=0;ti<S.traj.length;ti+=2) nt.push(S.traj[ti]); S.traj=nt; } // 长录制traj抽稀上限
       S.procMs = S.procMs*0.8 + (Date.now()-t0)*0.2;
-      if (Date.now() - S.lastWallAt > cfg.wallEveryMs) { S.lastWallAt = Date.now(); extractWalls(); }
+      if (Date.now() - S.lastWallAt > cfg.wallEveryMs && !S.wallPending) {
+        S.lastWallAt = Date.now();
+        if (typeof setTimeout !== 'undefined') {
+          S.wallPending = true;
+          setTimeout(function () { S.wallPending = false; extractWalls(); }, 0);
+        } else extractWalls();
+      }
     }
 
-    function extractWalls() {
+    function processFrame(f, pmClean, esp) {
+      var usedBefore = S.used;
+      processFrameInner(f, pmClean, esp);
+      if (cfg.recordLog) {
+        var wpts = S.used > usedBefore ? S.framePts[S.framePts.length-1] : [];
+        S.frameLog.push({pose:[S.x,S.y,S.dyaw], yawDisp:S.yawDisp, pitch:S.pitch, roll:S.roll,
+                         inl:S.lastInl, pts:wpts});
+      }
+    }
+    function extractWalls() { var wallT0 = Date.now();
       var res = cfg.res, occ = [];
       S.occSet.forEach(function (idx) {
         if (S.grid[idx] <= cfg.occThr) return;
@@ -422,24 +495,25 @@
         }
         if (nb >= 2) occ.push([(ix+0.5)*res, (iy+0.5)*res]);
       });
-      if (occ.length < 50) { S.walls = []; return; }
-      var sub = occ.filter(function(_,i){ return i % Math.max(1, Math.floor(occ.length/cfg.wallScorePts)) === 0; });
+      if (occ.length < 50) { S.walls = []; S.wallMs = Date.now()-wallT0; return; }
+      var sub = occ.filter(function(_,i){ return i % Math.max(1, Math.floor(occ.length/4000)) === 0; });
       function score(th) {
-        var c = Math.cos(th), s = Math.sin(th), b0 = {}, b1 = {}, sc = 0, k;
-        sub.forEach(function(p){
-          var i0 = Math.floor((p[0]*c+p[1]*s)/res), i1 = Math.floor((-p[0]*s+p[1]*c)/res);
-          b0[i0] = (b0[i0]||0)+1; b1[i1] = (b1[i1]||0)+1;
-        });
-        for (k in b0) sc += b0[k]*b0[k];
-        for (k in b1) sc += b1[k]*b1[k];
+        var c = Math.cos(th), sn = Math.sin(th), sc = 0;
+        var b0 = new Int32Array(2048), b1 = new Int32Array(2048);
+        for (var i = 0; i < sub.length; i++) {
+          var p = sub[i];
+          b0[Math.floor((p[0]*c+p[1]*sn)/res)+1024]++;
+          b1[Math.floor((-p[0]*sn+p[1]*c)/res)+1024]++;
+        }
+        for (var j = 0; j < 2048; j++) sc += b0[j]*b0[j] + b1[j]*b1[j];
         return sc;
       }
       var bestSc = -1, bestTh = 0, deg;
-      for (deg = -45; deg < 45; deg += 1) {
+      for (deg = -45; deg < 45; deg += 0.5) {
         var sc1 = score(deg*Math.PI/180);
         if (sc1 > bestSc) { bestSc = sc1; bestTh = deg*Math.PI/180; }
       }
-      for (deg = -1; deg <= 1.01; deg += 0.2) {
+      for (deg = -0.5; deg <= 0.51; deg += 0.1) {
         var th = bestTh + deg*Math.PI/180, sc2 = score(th);
         if (sc2 > bestSc) { bestSc = sc2; bestTh = th; }
       }
@@ -540,6 +614,7 @@
                 rms_cm: z[5], support_pts: z[6]};
       }).sort(function(a,b){return b.length_m-a.length_m;});
       S.walls.forEach(function(w,i){ w.id = 'W'+(i+1); });
+      S.wallMs = Date.now()-wallT0;
     }
 
     function occupiedPts() {
@@ -559,6 +634,6 @@
       state: function(){ return S; }, cfg: cfg
     };
   }
-  root.createV7Live = createV7Live;
-  if (typeof module !== 'undefined' && module.exports) module.exports = {createV7Live: createV7Live};
+  root.createV6Live = createV6Live; root.createV7Live = createV6Live;
+  if (typeof module !== 'undefined' && module.exports) module.exports = {createV6Live: createV6Live, createV7Live: createV6Live};
 })(typeof window !== 'undefined' ? window : globalThis);
